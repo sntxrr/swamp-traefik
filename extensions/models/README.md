@@ -10,7 +10,7 @@ GitHub repository its compose file and static configuration live in.
 | method    | writes                  | what it does |
 | --------- | ----------------------- | ------------ |
 | `inspect` | nothing                 | Live state: running version, start time, HTTP/TCP/UDP router and middleware status, whether plugins failed to load since this start. |
-| `check`   | nothing                 | Repository pins vs running vs upstream for Traefik, tracked images and every plugin. Reports findings: what is behind, remote plugins, undeployed pins, a published insecure API, disabled routers or plugin middlewares, and anything it could not determine. |
+| `check`   | nothing                 | Repository pins vs running vs upstream for Traefik, tracked images and every plugin. Reports findings: what is behind, remote plugins, undeployed pins, a published insecure API (not when the `traefik` entrypoint binds loopback, e.g. `127.0.0.1:8080`), disabled routers or plugin middlewares, and anything it could not determine. |
 | `bump`    | a pull request (opt-in) | One PR per component that is behind: an image tag, a remote plugin's version, or a re-vendored local plugin. **Dry-run by default.** |
 
 ## Why plugins get special treatment
@@ -43,6 +43,11 @@ So:
   - Files that did not change are not rewritten. Files the new tag no longer
     has are removed. New files it did not copy are listed in the PR for a
     reviewer.
+  - If `<pluginsLocalDir>/MANIFEST.sha256` exists, it is rewritten in the
+    same commit: one `<sha256>  src/<path>` line per tracked file under
+    `src/` after the change, in `LC_ALL=C` path order (the format `sha256sum`
+    writes). A repository that checks its vendored tree against that manifest
+    therefore passes CI without a hand edit. A symlink under `src/` is refused.
   - The record is edited only inside the bumped plugin's own section, so a
     record that lists two plugins at the same version never has the other one
     rewritten. If that section does not mention the old version, `bump` refuses

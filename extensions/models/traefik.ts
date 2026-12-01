@@ -4131,12 +4131,18 @@ export const model = {
   type: "@sntxrr/traefik/instance",
   description:
     "One Traefik deployment: its live state (version, router and middleware health, whether plugins loaded), how far its pinned Traefik, sidecar images and plugins have fallen behind upstream, and pull requests that bump them. `inspect` and `check` are read-only; `bump` writes only a pull request to the deployment's repository, dry-run by default.",
-  version: "2026.11.10.1",
+  version: "2026.12.01.1",
   upgrades: [
     {
       toVersion: "2026.11.10.1",
       description:
         "bump gains autoMerge, requiredChecks and mergeMethod (method arguments); global arguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.01.1",
+      description:
+        "check: a loopback-bound API entrypoint is not reported as published; bump: rewrites plugins-local/MANIFEST.sha256 when re-vendoring. Arguments unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],

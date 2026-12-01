@@ -1084,6 +1084,68 @@ export async function gitBlobSha(content: Uint8Array): Promise<string> {
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function sha256Hex(content: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new Uint8Array(content)),
+  );
+  return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Byte-wise comparison of UTF-8 paths, as `LC_ALL=C sort` orders them. */
+function compareBytes(a: string, b: string): number {
+  const x = new TextEncoder().encode(a);
+  const y = new TextEncoder().encode(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] !== y[i]) return x[i] - y[i];
+  }
+  return x.length - y.length;
+}
+
+/**
+ * A plugins manifest (`<pluginsLocalDir>/MANIFEST.sha256`) as it reads after
+ * `changes` are applied to the tracked tree: one `<sha256>  src/<path>` line
+ * per tracked file under `<pluginsLocalDir>/src/`, in `LC_ALL=C` path order,
+ * newline-terminated -- the format `sha256sum` writes, so a repository's own
+ * check (`sha256sum`, or `git ls-files | sort` piped through it) agrees.
+ * Files the changes do not touch are hashed from their blobs via `readBlob`.
+ * A symlink is refused: `sha256sum` would hash its target, which is not in
+ * the tree.
+ */
+export async function buildPluginsManifest(
+  pluginsLocalDir: string,
+  tracked: { path: string; sha: string; mode: string }[],
+  changes: { path: string; content: Uint8Array | null }[],
+  readBlob: (sha: string) => Promise<Uint8Array>,
+): Promise<string> {
+  const dir = pluginsLocalDir.replace(/\/+$/, "");
+  const src = `${dir}/src/`;
+  const files = new Map<string, { sha: string } | { content: Uint8Array }>();
+  for (const t of tracked) {
+    if (!t.path.startsWith(src)) continue;
+    if (t.mode === "120000") {
+      throw new Refusal(
+        `${t.path} is a symlink; a plugins manifest cannot be regenerated for it`,
+      );
+    }
+    files.set(t.path, { sha: t.sha });
+  }
+  for (const c of changes) {
+    if (!c.path.startsWith(src)) continue;
+    if (c.content === null) files.delete(c.path);
+    else files.set(c.path, { content: c.content });
+  }
+  if (files.size === 0) {
+    throw new Error(`no tracked files under ${src}`);
+  }
+  const lines: string[] = [];
+  for (const path of [...files.keys()].sort(compareBytes)) {
+    const f = files.get(path)!;
+    const bytes = "content" in f ? f.content : await readBlob(f.sha);
+    lines.push(`${await sha256Hex(bytes)}  ${path.slice(dir.length + 1)}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
@@ -1227,6 +1289,20 @@ export class GitHub {
       { allow404: true },
     );
     return r.status !== 404;
+  }
+
+  /** A blob's raw bytes by its sha. */
+  async getBlob(repo: string, sha: string): Promise<Uint8Array> {
+    const r = await this.request(
+      "GET",
+      `/repos/${repo}/git/blobs/${encodeURIComponent(sha)}`,
+    );
+    const d = asRecord(r.data);
+    if (d.encoding !== "base64" || typeof d.content !== "string") {
+      throw new Error(`${repo} blob ${sha}: unexpected encoding ${d.encoding}`);
+    }
+    const bin = atob(d.content.replace(/\n/g, ""));
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0));
   }
 
   /** A file's text at a ref (a branch or commit), or null when absent. */
@@ -3454,7 +3530,7 @@ function planRemotePluginBump(
   }];
 }
 
-async function planLocalPluginBump(
+export async function planLocalPluginBump(
   g: GlobalArgs,
   gh: GitHub,
   desired: Desired,
@@ -3576,6 +3652,44 @@ async function planLocalPluginBump(
     content: new TextEncoder().encode(updated),
     mode: "100644",
   });
+  // A repository that checks its vendored tree against a manifest fails CI
+  // on a re-vendor that leaves the manifest stale, so rewrite it in the same
+  // commit. Absent manifest: nothing to keep current.
+  const manifestPath = `${desired.pluginsLocalDir}/MANIFEST.sha256`;
+  const manifest = await gh.getFile(repo, manifestPath, desired.commit);
+  if (manifest !== null) {
+    const tracked = await gh.listTree(
+      repo,
+      desired.commit,
+      `${desired.pluginsLocalDir}/src`,
+    );
+    const rewritten = await buildPluginsManifest(
+      desired.pluginsLocalDir,
+      tracked,
+      out,
+      (sha) => gh.getBlob(repo, sha),
+    );
+    if (rewritten !== manifest.text) {
+      const was = manifest.text.split("\n");
+      const now = rewritten.split("\n");
+      out.push({
+        path: manifestPath,
+        action: "modify",
+        changes: now.map((line, i) => ({
+          line: i + 1,
+          before: was[i] ?? "",
+          after: line,
+        })).filter((x) => x.before !== x.after),
+        content: new TextEncoder().encode(rewritten),
+        mode: "100644",
+      });
+    }
+    notes.push(
+      `${manifestPath} regenerated: ${
+        rewritten.split("\n").length - 1
+      } tracked plugin files`,
+    );
+  }
   notes.push(
     `vendored from ${upstream} tag ${to} (commit ${commit}), tarball sha256 ${tarball.sha256}`,
     `${keep.length} files vendored, ${unchanged} of them unchanged (tests, examples and CI files left out)`,

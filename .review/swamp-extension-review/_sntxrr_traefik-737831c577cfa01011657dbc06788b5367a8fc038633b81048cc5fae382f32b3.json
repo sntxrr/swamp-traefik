@@ -1,0 +1,82 @@
+{
+  "extension": "@sntxrr/traefik",
+  "version": "2026.12.01.1",
+  "reviewedAt": "2026-12-01T23:22:45Z",
+  "dimensions": [
+    {
+      "id": "credentials-secrets",
+      "verdict": "pass",
+      "note": "No new secret handling; getBlob uses the existing token path; manifest content is hashes only."
+    },
+    {
+      "id": "logging-quality",
+      "verdict": "pass",
+      "note": "Review fix: notes say 'rewritten' or 'already current'; manifest line changes list removed/added lines, not a positional diff."
+    },
+    {
+      "id": "error-handling",
+      "verdict": "pass",
+      "note": "Absent manifest is a 404 and skipped; unexpected blob encoding throws; symlink under src/ and a stale base manifest are Refusals naming paths."
+    },
+    {
+      "id": "testing-completeness",
+      "verdict": "pass",
+      "note": "Review fix: readDesired end-to-end test (host network + loopback/every-interface); stale-manifest refusal test; manifestDrift test. Mutations M1 wiring, M2 preflight, M3 rewrite each fail a test. 104 pass."
+    },
+    {
+      "id": "idempotency-resilience",
+      "verdict": "pass",
+      "note": "Review fix: a manifest stale at the base commit is refused before download, so drift is never re-baselined into a bump that may auto-merge."
+    },
+    {
+      "id": "api-contracts",
+      "verdict": "pass",
+      "note": "/git/blobs/{sha} base64 decode; all reads at desired.commit, which is the PR's parent."
+    },
+    {
+      "id": "resource-management",
+      "verdict": "pass",
+      "note": "Review fix: one recursive tree listing per re-vendor; blob cache seeded from the tarball; base files fetched once each. Still one serial GET per tracked src/ file, acceptable for plugin trees."
+    },
+    {
+      "id": "published-surface-hygiene",
+      "verdict": "pass",
+      "note": "Diff, commits and README carry only example names; pre-push denylist (45 patterns) gives 0 hits."
+    },
+    {
+      "id": "schema-strictness",
+      "verdict": "na",
+      "note": "No Zod schema touched; StaticSettings is internal."
+    },
+    {
+      "id": "lifetime-gc",
+      "verdict": "na",
+      "note": "No new resources."
+    },
+    {
+      "id": "crud-completeness",
+      "verdict": "na",
+      "note": "No new resource kinds."
+    },
+    {
+      "id": "preflight-checks",
+      "verdict": "pass",
+      "note": "Manifest drift and symlinks are checked before the tarball download and before any write."
+    },
+    {
+      "id": "instance-names",
+      "verdict": "na",
+      "note": "Unchanged."
+    },
+    {
+      "id": "data-access",
+      "verdict": "pass",
+      "note": "Reads only the tree, blobs and manifest at the planned commit; no plugin config or env read."
+    },
+    {
+      "id": "version-upgrades",
+      "verdict": "pass",
+      "note": "2026.12.01.1 upgrade entry is identity; arguments unchanged; manifest.yaml and model version agree."
+    }
+  ]
+}

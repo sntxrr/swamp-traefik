@@ -1146,6 +1146,35 @@ export async function buildPluginsManifest(
   return lines.join("\n") + "\n";
 }
 
+/**
+ * The paths whose manifest line differs between two manifests: changed,
+ * missing from `actual`, or not in `recorded`. A line that is not
+ * `<hash>  <path>` is reported whole.
+ */
+export function manifestDrift(recorded: string, actual: string): string[] {
+  const parse = (text: string) => {
+    const m = new Map<string, string>();
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      const at = line.indexOf("  ");
+      if (at < 0) m.set(line, "");
+      else m.set(line.slice(at + 2), line.slice(0, at));
+    }
+    return m;
+  };
+  const a = parse(recorded);
+  const b = parse(actual);
+  const out: string[] = [];
+  for (const [path, hash] of b) {
+    if (!a.has(path)) out.push(`${path} not listed`);
+    else if (a.get(path) !== hash) out.push(`${path} changed`);
+  }
+  for (const path of a.keys()) {
+    if (!b.has(path)) out.push(`${path} listed but not tracked`);
+  }
+  return out.length ? out : ["line format or order"];
+}
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
@@ -2580,7 +2609,10 @@ export interface Desired {
   files: Map<string, string>;
 }
 
-async function readDesired(g: GlobalArgs, gh: GitHub): Promise<Desired> {
+export async function readDesired(
+  g: GlobalArgs,
+  gh: GitHub,
+): Promise<Desired> {
   const repo = g.repo!;
   // Pin every read to one commit, so the plan and the PR's parent agree.
   const commit = await gh.branchHead(repo, g.ref);
@@ -3563,7 +3595,47 @@ export async function planLocalPluginBump(
     );
   }
   const dest = `${desired.pluginsLocalDir}/src/${plugin.moduleName}`;
-  const existing = await gh.listTree(repo, desired.commit, dest);
+  // One listing of every vendored plugin: this plugin's files, and every
+  // tracked file a plugins manifest covers.
+  const srcTree = await gh.listTree(
+    repo,
+    desired.commit,
+    `${desired.pluginsLocalDir}/src`,
+  );
+  const existing = srcTree.filter((e) => e.path.startsWith(`${dest}/`));
+  // Blob bytes by git sha: the new tag's files are added below, so only
+  // files the bump does not ship are fetched.
+  const blobs = new Map<string, Uint8Array>();
+  const readBlob = async (sha: string) => {
+    let b = blobs.get(sha);
+    if (!b) {
+      b = await gh.getBlob(repo, sha);
+      blobs.set(sha, b);
+    }
+    return b;
+  };
+  // A repository that checks its vendored tree against a manifest fails CI
+  // on a re-vendor that leaves the manifest stale, so it is rewritten in the
+  // same commit. It must be current BEFORE the bump: rewriting a stale one
+  // would fold changes nobody reviewed (a hand edit to another plugin) into
+  // a version bump that may be armed for auto-merge.
+  const manifestPath = `${desired.pluginsLocalDir}/MANIFEST.sha256`;
+  const manifest = await gh.getFile(repo, manifestPath, desired.commit);
+  if (manifest !== null) {
+    const atBase = await buildPluginsManifest(
+      desired.pluginsLocalDir,
+      srcTree,
+      [],
+      readBlob,
+    );
+    if (atBase !== manifest.text) {
+      throw new Refusal(
+        `${manifestPath} does not match the tracked plugin files at ${desired.commit} (${
+          manifestDrift(manifest.text, atBase).slice(0, 10).join(", ")
+        }); fix it on ${g.ref} first, so this bump does not carry unreviewed changes`,
+      );
+    }
+  }
   if (existing.length === 0) {
     throw new Error(
       `${repo}@${desired.commit}: no vendored sources under ${dest}`,
@@ -3603,6 +3675,7 @@ export async function planLocalPluginBump(
       );
     }
     const mode = file.executable ? "100755" : "100644";
+    blobs.set(await gitBlobSha(content), content);
     const before = existingByPath.get(path);
     if (
       before && before.mode === mode &&
@@ -3652,43 +3725,43 @@ export async function planLocalPluginBump(
     content: new TextEncoder().encode(updated),
     mode: "100644",
   });
-  // A repository that checks its vendored tree against a manifest fails CI
-  // on a re-vendor that leaves the manifest stale, so rewrite it in the same
-  // commit. Absent manifest: nothing to keep current.
-  const manifestPath = `${desired.pluginsLocalDir}/MANIFEST.sha256`;
-  const manifest = await gh.getFile(repo, manifestPath, desired.commit);
   if (manifest !== null) {
-    const tracked = await gh.listTree(
-      repo,
-      desired.commit,
-      `${desired.pluginsLocalDir}/src`,
-    );
     const rewritten = await buildPluginsManifest(
       desired.pluginsLocalDir,
-      tracked,
+      srcTree,
       out,
-      (sha) => gh.getBlob(repo, sha),
+      readBlob,
     );
+    const count = rewritten.split("\n").length - 1;
     if (rewritten !== manifest.text) {
       const was = manifest.text.split("\n");
       const now = rewritten.split("\n");
+      const wasSet = new Set(was);
+      const nowSet = new Set(now);
       out.push({
         path: manifestPath,
         action: "modify",
-        changes: now.map((line, i) => ({
-          line: i + 1,
-          before: was[i] ?? "",
-          after: line,
-        })).filter((x) => x.before !== x.after),
+        changes: [
+          ...was.flatMap((line, i) =>
+            line && !nowSet.has(line)
+              ? [{ line: i + 1, before: line, after: "" }]
+              : []
+          ),
+          ...now.flatMap((line, i) =>
+            line && !wasSet.has(line)
+              ? [{ line: i + 1, before: "", after: line }]
+              : []
+          ),
+        ],
         content: new TextEncoder().encode(rewritten),
         mode: "100644",
       });
+      notes.push(`${manifestPath} rewritten: ${count} tracked plugin files`);
+    } else {
+      notes.push(
+        `${manifestPath} already current: ${count} tracked plugin files`,
+      );
     }
-    notes.push(
-      `${manifestPath} regenerated: ${
-        rewritten.split("\n").length - 1
-      } tracked plugin files`,
-    );
   }
   notes.push(
     `vendored from ${upstream} tag ${to} (commit ${commit}), tarball sha256 ${tarball.sha256}`,

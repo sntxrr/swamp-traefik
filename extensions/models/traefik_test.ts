@@ -6,6 +6,7 @@ import {
 } from "jsr:@std/assert@1.0.19";
 import {
   allowCatalogTestData,
+  apiIsPublished,
   armAutoMerge,
   ARMED_LABEL,
   type ArmTarget,
@@ -29,6 +30,7 @@ import {
   githubRepoOfModule,
   graphqlPath,
   hasConfigFlags,
+  isLoopbackAddress,
   liveScript,
   locateStaticFile,
   logLineTime,
@@ -320,6 +322,95 @@ Deno.test("static TOML: remote and local plugins, log file, API port", () => {
   assertEquals(l.plugins[0].mode, "local");
   assertEquals(l.apiEntrypointPort, 8080);
   assert(l.apiInsecure);
+});
+
+Deno.test("isLoopbackAddress: loopback binds vs every-interface binds", () => {
+  for (
+    const a of [
+      "127.0.0.1:8080",
+      "127.1.2.3:8080/tcp",
+      "[::1]:8080",
+      "localhost:8080",
+      `"127.0.0.1:8080"`,
+      "LOCALHOST:9000",
+    ]
+  ) {
+    assert(isLoopbackAddress(a), a);
+  }
+  for (
+    const a of [
+      ":8080",
+      "0.0.0.0:8080",
+      "[::]:8080",
+      "10.0.0.5:8080",
+      "127.0.0.1",
+      "127.0.0.1.example:8080",
+      "",
+      null,
+      undefined,
+    ]
+  ) {
+    assertFalse(isLoopbackAddress(a), String(a));
+  }
+});
+
+Deno.test("static settings: the traefik entrypoint's loopback bind, from a file and from flags", () => {
+  const yml = (addr: string | null) =>
+    staticFromDocument(parseStaticFile(
+      "t.yml",
+      `api:\n  insecure: true\nentryPoints:\n  web:\n    address: ":80"\n` +
+        (addr === null ? "" : `  traefik:\n    address: "${addr}"\n`),
+    ));
+  assert(yml("127.0.0.1:8080").apiEntrypointLoopback);
+  assertEquals(yml("127.0.0.1:8080").apiEntrypointPort, 8080);
+  assertFalse(yml(":8080").apiEntrypointLoopback);
+  // No traefik entrypoint declared: Traefik creates one on :8080, every interface.
+  assertFalse(yml(null).apiEntrypointLoopback);
+  assert(
+    staticFromCli([
+      "--api.insecure=true",
+      "--entrypoints.traefik.address=127.0.0.1:9000",
+    ]).apiEntrypointLoopback,
+  );
+  assertFalse(staticFromCli(["--api.insecure=true"]).apiEntrypointLoopback);
+});
+
+Deno.test("apiIsPublished: a loopback entrypoint is never published, host network or ports", () => {
+  const host = parseCompose(
+    "c.yml",
+    "services:\n  traefik:\n    image: traefik:v3.8.0\n    network_mode: host\n",
+  );
+  const ports = parseCompose(
+    "c.yml",
+    `services:\n  traefik:\n    image: traefik:v3.8.0\n    ports:\n      - "8080:8080"\n`,
+  );
+  const base = {
+    apiInsecure: true,
+    logFilePath: null,
+    apiEntrypointPort: 8080,
+    plugins: [],
+  };
+  // The false positive this fixes: host networking with a loopback-bound API.
+  assertFalse(
+    apiIsPublished({ ...base, apiEntrypointLoopback: true }, host, "traefik"),
+  );
+  assertFalse(
+    apiIsPublished({ ...base, apiEntrypointLoopback: true }, ports, "traefik"),
+  );
+  // Unchanged: every-interface binds are still published.
+  assert(
+    apiIsPublished({ ...base, apiEntrypointLoopback: false }, host, "traefik"),
+  );
+  assert(
+    apiIsPublished({ ...base, apiEntrypointLoopback: false }, ports, "traefik"),
+  );
+  assertFalse(
+    apiIsPublished(
+      { ...base, apiInsecure: false, apiEntrypointLoopback: false },
+      host,
+      "traefik",
+    ),
+  );
 });
 
 Deno.test("publishesPort: published API vs loopback-only, ranges, host network", () => {
@@ -998,6 +1089,7 @@ Deno.test("review 2.1: unknown versions, unresolved images and no static config 
         apiInsecure: false,
         logFilePath: null,
         apiEntrypointPort: 8080,
+        apiEntrypointLoopback: false,
         plugins: [],
       },
       apiPublished: false,

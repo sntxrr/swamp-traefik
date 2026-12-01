@@ -301,6 +301,13 @@ export interface StaticSettings {
   logFilePath: string | null;
   /** The `traefik` entrypoint's port, which serves the insecure API. */
   apiEntrypointPort: number;
+  /**
+   * Whether that entrypoint binds a loopback address (`127.0.0.1:8080`,
+   * `[::1]:8080`, `localhost:8080`). A loopback bind is unreachable from
+   * outside the container's network namespace whatever compose publishes, so
+   * the insecure API it serves is not exposed.
+   */
+  apiEntrypointLoopback: boolean;
   plugins: PluginDecl[];
 }
 
@@ -563,8 +570,26 @@ export function staticFromCli(args: string[]): StaticSettings {
     apiInsecure: (flags.get("api.insecure") ?? "").toLowerCase() === "true",
     logFilePath: flags.get("log.filepath") ?? null,
     apiEntrypointPort: portOf(flags.get("entrypoints.traefik.address")) ?? 8080,
+    apiEntrypointLoopback: isLoopbackAddress(
+      flags.get("entrypoints.traefik.address"),
+    ),
     plugins: [...plugins.values()].filter((p) => p.moduleName),
   };
+}
+
+/**
+ * Whether an entrypoint address (`host:port[/proto]`) binds loopback only. An
+ * empty host (`:8080`) binds every interface; so does an unparseable one.
+ */
+export function isLoopbackAddress(
+  address: string | null | undefined,
+): boolean {
+  if (!address) return false;
+  const m = unquote(address).trim().match(/^(.*):\d+(\/\w+)?$/);
+  if (!m) return false;
+  const host = m[1].replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host === "::1" ||
+    host === "localhost";
 }
 
 function portOf(address: string | null | undefined): number | null {
@@ -619,6 +644,9 @@ export function staticFromDocument(
     apiEntrypointPort:
       portOf(asString(field(asRecord(field(eps, "traefik")), "address"))) ??
         8080,
+    apiEntrypointLoopback: isLoopbackAddress(
+      asString(field(asRecord(field(eps, "traefik")), "address")),
+    ),
     plugins,
   };
 }
@@ -687,6 +715,21 @@ export function publishesPort(
     }
   }
   return false;
+}
+
+/**
+ * Whether the insecure API is reachable from off the host: it is served
+ * (`api.insecure`), its entrypoint does not bind loopback, and compose exposes
+ * that port. A loopback bind wins over `network_mode: host` and over `ports`,
+ * since nothing outside the container's network namespace can reach it.
+ */
+export function apiIsPublished(
+  settings: StaticSettings,
+  doc: Record<string, unknown>,
+  service: string,
+): boolean {
+  return settings.apiInsecure && !settings.apiEntrypointLoopback &&
+    publishesPort(doc, service, settings.apiEntrypointPort);
 }
 
 /** `github.com/owner/repo[/sub]` -> `owner/repo`, else null. */
@@ -2501,6 +2544,7 @@ async function readDesired(g: GlobalArgs, gh: GitHub): Promise<Desired> {
     apiInsecure: false,
     logFilePath: null,
     apiEntrypointPort: 8080,
+    apiEntrypointLoopback: false,
     plugins: [],
   };
   let configSource: Desired["configSource"] = "none";
@@ -2600,8 +2644,7 @@ async function readDesired(g: GlobalArgs, gh: GitHub): Promise<Desired> {
     ignoredFlags,
     settings,
     shadowedStaticFile: shadowed,
-    apiPublished: settings.apiInsecure &&
-      publishesPort(traefik.doc, traefik.service, settings.apiEntrypointPort),
+    apiPublished: apiIsPublished(settings, traefik.doc, traefik.service),
     pluginsLocalDir,
     vendorRecordPath,
     vendorRecord,

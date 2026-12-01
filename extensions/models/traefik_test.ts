@@ -2,16 +2,19 @@ import {
   assert,
   assertEquals,
   assertFalse,
+  assertRejects,
   assertStringIncludes,
 } from "jsr:@std/assert@1.0.19";
 import {
   allowCatalogTestData,
+  apiIsPublished,
   armAutoMerge,
   ARMED_LABEL,
   type ArmTarget,
   autoMergeAllows,
   type AutoMergeGate,
   autoMergeKind,
+  buildPluginsManifest,
   buildRuntime,
   bumpOne,
   chooseTarget,
@@ -29,9 +32,11 @@ import {
   githubRepoOfModule,
   graphqlPath,
   hasConfigFlags,
+  isLoopbackAddress,
   liveScript,
   locateStaticFile,
   logLineTime,
+  manifestDrift,
   missingChecks,
   model,
   parseCompose,
@@ -40,10 +45,12 @@ import {
   parseStaticFile,
   parseTag,
   parseVersion,
+  planLocalPluginBump,
   type PluginDecl,
   pluginsDisabledRecord,
   prBody,
   publishesPort,
+  readDesired,
   recordSection,
   refPath,
   Refusal,
@@ -320,6 +327,95 @@ Deno.test("static TOML: remote and local plugins, log file, API port", () => {
   assertEquals(l.plugins[0].mode, "local");
   assertEquals(l.apiEntrypointPort, 8080);
   assert(l.apiInsecure);
+});
+
+Deno.test("isLoopbackAddress: loopback binds vs every-interface binds", () => {
+  for (
+    const a of [
+      "127.0.0.1:8080",
+      "127.1.2.3:8080/tcp",
+      "[::1]:8080",
+      "localhost:8080",
+      `"127.0.0.1:8080"`,
+      "LOCALHOST:9000",
+    ]
+  ) {
+    assert(isLoopbackAddress(a), a);
+  }
+  for (
+    const a of [
+      ":8080",
+      "0.0.0.0:8080",
+      "[::]:8080",
+      "10.0.0.5:8080",
+      "127.0.0.1",
+      "127.0.0.1.example:8080",
+      "",
+      null,
+      undefined,
+    ]
+  ) {
+    assertFalse(isLoopbackAddress(a), String(a));
+  }
+});
+
+Deno.test("static settings: the traefik entrypoint's loopback bind, from a file and from flags", () => {
+  const yml = (addr: string | null) =>
+    staticFromDocument(parseStaticFile(
+      "t.yml",
+      `api:\n  insecure: true\nentryPoints:\n  web:\n    address: ":80"\n` +
+        (addr === null ? "" : `  traefik:\n    address: "${addr}"\n`),
+    ));
+  assert(yml("127.0.0.1:8080").apiEntrypointLoopback);
+  assertEquals(yml("127.0.0.1:8080").apiEntrypointPort, 8080);
+  assertFalse(yml(":8080").apiEntrypointLoopback);
+  // No traefik entrypoint declared: Traefik creates one on :8080, every interface.
+  assertFalse(yml(null).apiEntrypointLoopback);
+  assert(
+    staticFromCli([
+      "--api.insecure=true",
+      "--entrypoints.traefik.address=127.0.0.1:9000",
+    ]).apiEntrypointLoopback,
+  );
+  assertFalse(staticFromCli(["--api.insecure=true"]).apiEntrypointLoopback);
+});
+
+Deno.test("apiIsPublished: a loopback entrypoint is never published, host network or ports", () => {
+  const host = parseCompose(
+    "c.yml",
+    "services:\n  traefik:\n    image: traefik:v3.8.0\n    network_mode: host\n",
+  );
+  const ports = parseCompose(
+    "c.yml",
+    `services:\n  traefik:\n    image: traefik:v3.8.0\n    ports:\n      - "8080:8080"\n`,
+  );
+  const base = {
+    apiInsecure: true,
+    logFilePath: null,
+    apiEntrypointPort: 8080,
+    plugins: [],
+  };
+  // The false positive this fixes: host networking with a loopback-bound API.
+  assertFalse(
+    apiIsPublished({ ...base, apiEntrypointLoopback: true }, host, "traefik"),
+  );
+  assertFalse(
+    apiIsPublished({ ...base, apiEntrypointLoopback: true }, ports, "traefik"),
+  );
+  // Unchanged: every-interface binds are still published.
+  assert(
+    apiIsPublished({ ...base, apiEntrypointLoopback: false }, host, "traefik"),
+  );
+  assert(
+    apiIsPublished({ ...base, apiEntrypointLoopback: false }, ports, "traefik"),
+  );
+  assertFalse(
+    apiIsPublished(
+      { ...base, apiInsecure: false, apiEntrypointLoopback: false },
+      host,
+      "traefik",
+    ),
+  );
 });
 
 Deno.test("publishesPort: published API vs loopback-only, ranges, host network", () => {
@@ -998,6 +1094,7 @@ Deno.test("review 2.1: unknown versions, unresolved images and no static config 
         apiInsecure: false,
         logFilePath: null,
         apiEntrypointPort: 8080,
+        apiEntrypointLoopback: false,
         plugins: [],
       },
       apiPublished: false,
@@ -1929,4 +2026,289 @@ Deno.test("auto-merge: a 0.x minor counts as a major", () => {
     "major",
     "a prerelease is never unattended",
   );
+});
+
+// --- plugins manifest (MANIFEST.sha256) ---------------------------------------
+
+async function sha256Of(text: string): Promise<string> {
+  const d = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+  );
+  return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+Deno.test("buildPluginsManifest: tracked files after the change, C order, sha256sum format", async () => {
+  const enc = (x: string) => new TextEncoder().encode(x);
+  const blobs: Record<string, string> = { s1: "geo", s2: "keep", s3: "gone" };
+  const out = await buildPluginsManifest(
+    "t/plugins-local/",
+    [
+      {
+        path: "t/plugins-local/src/m/geo/.traefik.yml",
+        sha: "s1",
+        mode: "100644",
+      },
+      { path: "t/plugins-local/src/m/b/Z.go", sha: "s2", mode: "100644" },
+      { path: "t/plugins-local/src/m/b/old.go", sha: "s3", mode: "100644" },
+      { path: "t/plugins-local/README.md", sha: "s9", mode: "100644" },
+    ],
+    [
+      { path: "t/plugins-local/src/m/b/old.go", content: null },
+      { path: "t/plugins-local/src/m/b/a.go", content: enc("new") },
+      { path: "t/plugins-local/README.md", content: enc("record") },
+    ],
+    (sha) => Promise.resolve(enc(blobs[sha])),
+  );
+  // Byte order: "Z" (0x5a) sorts before "a" (0x61), as LC_ALL=C sort does.
+  assertEquals(
+    out,
+    `${await sha256Of("keep")}  src/m/b/Z.go\n` +
+      `${await sha256Of("new")}  src/m/b/a.go\n` +
+      `${await sha256Of("geo")}  src/m/geo/.traefik.yml\n`,
+  );
+  await assertRejects(() =>
+    buildPluginsManifest(
+      "p",
+      [{ path: "p/src/l", sha: "x", mode: "120000" }],
+      [],
+      () => Promise.resolve(enc("")),
+    )
+  );
+});
+
+/** Run planLocalPluginBump for bouncer v1.4.2 -> v1.4.3 against a fake GitHub. */
+async function revendorAgainstFakeGitHub(
+  manifestMode: "current" | "stale" | "absent",
+): Promise<
+  {
+    files: { path: string; content: Uint8Array | null }[];
+    notes: string[];
+    fetched: string[];
+  }
+> {
+  const enc = (x: string) => new TextEncoder().encode(x);
+  const dir = "traefik/plugins-local";
+  const dest = `${dir}/src/github.com/example/bouncer`;
+  const base: Record<string, string> = {
+    [`${dest}/.traefik.yml`]: "displayName: bouncer\n",
+    [`${dest}/bouncer.go`]: "package bouncer // v1.4.2\n",
+    [`${dest}/old.go`]: "package bouncer // removed upstream\n",
+    [`${dir}/src/github.com/example/geoblock/.traefik.yml`]:
+      "displayName: geo\n",
+  };
+  const record = `- bouncer v1.4.2 commit ${"a".repeat(40)} sha256 ${
+    "b".repeat(64)
+  }\n`;
+  let manifest: string | null = null;
+  if (manifestMode !== "absent") {
+    const srcPaths = Object.keys(base).filter((p) =>
+      p.startsWith(`${dir}/src/`)
+    )
+      .sort();
+    manifest = "";
+    for (const p of srcPaths) {
+      const text =
+        manifestMode === "stale" && p.endsWith("geoblock/.traefik.yml")
+          ? "hand-edited\n"
+          : base[p];
+      manifest += `${await sha256Of(text)}  ${p.slice(dir.length + 1)}\n`;
+    }
+  }
+  const fetched: string[] = [];
+  const shaToText = new Map<string, string>();
+  const tree: { path: string; type: string; sha: string; mode: string }[] = [];
+  for (const [path, text] of Object.entries(base)) {
+    const sha = await gitBlobSha(enc(text));
+    shaToText.set(sha, text);
+    tree.push({ path, type: "blob", sha, mode: "100644" });
+  }
+  const entry = (name: string, text: string) => {
+    const body = enc(text);
+    const block = new Uint8Array(Math.ceil(body.length / 512) * 512);
+    block.set(body);
+    return [tarHeader(`bouncer-x/${name}`, "0", body.length), block];
+  };
+  const tarball = await gzipTar([
+    ...entry(".traefik.yml", "displayName: bouncer\n"),
+    ...entry("bouncer.go", "package bouncer // v1.4.3\n"),
+  ]);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL | Request) => {
+    const url = String(input);
+    fetched.push(url);
+    const json = (body: unknown, status = 200) =>
+      Promise.resolve(new Response(JSON.stringify(body), { status }));
+    if (url.includes("/archive/")) {
+      return Promise.resolve(
+        new Response(new Uint8Array(tarball), { status: 200 }),
+      );
+    }
+    if (url.includes("/git/trees/")) return json({ truncated: false, tree });
+    if (url.includes("/git/ref/tags/")) {
+      return json({ object: { type: "commit", sha: "e".repeat(40) } });
+    }
+    const blob = url.match(/\/git\/blobs\/([0-9a-f]+)/);
+    if (blob) {
+      return json({
+        encoding: "base64",
+        content: btoa(shaToText.get(blob[1])!),
+      });
+    }
+    const contents = url.match(/\/contents\/([^?]+)/);
+    if (contents) {
+      const path = decodeURIComponent(contents[1]);
+      const text = path === `${dir}/MANIFEST.sha256` ? manifest : base[path];
+      return text == null
+        ? json({ message: "Not Found" }, 404)
+        : json({ type: "file", content: btoa(text), sha: "x" });
+    }
+    return json({ message: `unexpected ${url}` }, 500);
+  }) as typeof fetch;
+  try {
+    const gh = new GitHub("https://api.example", "T", 1000);
+    const notes: string[] = [];
+    const files = await planLocalPluginBump(
+      { repo: "o/r", timeoutMs: 1000 } as unknown as Parameters<
+        typeof planLocalPluginBump
+      >[0],
+      gh,
+      {
+        commit: "c".repeat(40),
+        pluginsLocalDir: dir,
+        vendorRecordPath: `${dir}/README.md`,
+        vendorRecord: record,
+        settings: { plugins: [BOUNCER] },
+      } as unknown as Parameters<typeof planLocalPluginBump>[2],
+      {
+        upstream: "example/bouncer",
+        pinned: "v1.4.2",
+      } as unknown as Parameters<
+        typeof planLocalPluginBump
+      >[3],
+      BOUNCER,
+      "v1.4.3",
+      notes,
+    );
+    return { files, notes, fetched };
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+Deno.test("bump re-vendor: a present MANIFEST.sha256 is rewritten in the same commit", async () => {
+  const { files, notes, fetched } = await revendorAgainstFakeGitHub("current");
+  const m = files.find((f) =>
+    f.path === "traefik/plugins-local/MANIFEST.sha256"
+  );
+  assert(m, "manifest not in the change set");
+  assertEquals(
+    new TextDecoder().decode(m!.content!),
+    `${await sha256Of(
+      "displayName: bouncer\n",
+    )}  src/github.com/example/bouncer/.traefik.yml\n` +
+      `${await sha256Of(
+        "package bouncer // v1.4.3\n",
+      )}  src/github.com/example/bouncer/bouncer.go\n` +
+      `${await sha256Of(
+        "displayName: geo\n",
+      )}  src/github.com/example/geoblock/.traefik.yml\n`,
+  );
+  // old.go is deleted in the same change set and is not in the manifest.
+  assert(files.some((f) => f.path.endsWith("/old.go") && f.content === null));
+  // One tree listing; the new tag's files come from the tarball, not blobs.
+  assertEquals(fetched.filter((u) => u.includes("/git/trees/")).length, 1);
+  const blobGets = fetched.filter((u) => u.includes("/git/blobs/")).length;
+  assertEquals(blobGets, 4, "base files hashed once each, none re-fetched");
+  assert(
+    notes.some((n) =>
+      n.includes("MANIFEST.sha256 rewritten: 3 tracked plugin files")
+    ),
+  );
+});
+
+Deno.test("bump re-vendor: no MANIFEST.sha256, none is created", async () => {
+  const { files, notes } = await revendorAgainstFakeGitHub("absent");
+  assertFalse(files.some((f) => f.path.endsWith("MANIFEST.sha256")));
+  assertFalse(notes.some((n) => n.includes("MANIFEST")));
+  assert(files.some((f) => f.path.endsWith("/bouncer.go")));
+});
+
+Deno.test("bump re-vendor: a manifest already stale at the base is refused before downloading", async () => {
+  let err: unknown = null;
+  const realFetch = globalThis.fetch;
+  try {
+    await revendorAgainstFakeGitHub("stale");
+  } catch (e) {
+    err = e;
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert(err instanceof Error, "expected a refusal");
+  assertStringIncludes(
+    (err as Error).message,
+    "src/github.com/example/geoblock/.traefik.yml changed",
+  );
+  assertStringIncludes((err as Error).message, "unreviewed changes");
+});
+
+Deno.test("manifestDrift names changed, unlisted and untracked paths", () => {
+  assertEquals(
+    manifestDrift(
+      "h1  src/a\nh2  src/b\nh9  src/gone\n",
+      "h1  src/a\nhX  src/b\nh3  src/new\n",
+    ),
+    ["src/b changed", "src/new not listed", "src/gone listed but not tracked"],
+  );
+  assertEquals(
+    manifestDrift("h1  src/b\nh0  src/a\n", "h0  src/a\nh1  src/b\n"),
+    [
+      "line format or order",
+    ],
+  );
+});
+
+Deno.test("readDesired: host network + loopback-bound API is not published; every-interface is", async () => {
+  const compose =
+    "services:\n  traefik:\n    image: traefik:v3.8.0\n    network_mode: host\n" +
+    "    volumes:\n      - ./data/traefik.yml:/traefik.yml:ro\n";
+  const staticYml = (addr: string) =>
+    `api:\n  insecure: true\nentryPoints:\n  traefik:\n    address: "${addr}"\n  https:\n    address: ":443"\n`;
+  const run = async (addr: string) => {
+    const files: Record<string, string> = {
+      "docker-compose.yaml": compose,
+      "data/traefik.yml": staticYml(addr),
+    };
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: string | URL | Request) => {
+      const url = String(input);
+      const json = (body: unknown, status = 200) =>
+        Promise.resolve(new Response(JSON.stringify(body), { status }));
+      if (url.includes("/git/ref/heads/")) {
+        return json({ object: { type: "commit", sha: "c".repeat(40) } });
+      }
+      const m = url.match(/\/contents\/([^?]+)/);
+      const text = m ? files[decodeURIComponent(m[1])] : undefined;
+      return text === undefined
+        ? json({ message: "Not Found" }, 404)
+        : json({ type: "file", content: btoa(text), sha: "x" });
+    }) as typeof fetch;
+    try {
+      return await readDesired(
+        {
+          repo: "o/r",
+          ref: "main",
+          composeFiles: ["docker-compose.yaml"],
+        } as unknown as Parameters<typeof readDesired>[0],
+        new GitHub("https://api.example", "T", 1000),
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  const loop = await run("127.0.0.1:8080");
+  assertEquals(loop.configSource, "file");
+  assert(loop.settings.apiEntrypointLoopback);
+  assertFalse(loop.apiPublished);
+  const open = await run(":8080");
+  assert(open.apiPublished);
 });

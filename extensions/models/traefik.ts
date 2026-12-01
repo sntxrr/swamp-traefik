@@ -301,6 +301,13 @@ export interface StaticSettings {
   logFilePath: string | null;
   /** The `traefik` entrypoint's port, which serves the insecure API. */
   apiEntrypointPort: number;
+  /**
+   * Whether that entrypoint binds a loopback address (`127.0.0.1:8080`,
+   * `[::1]:8080`, `localhost:8080`). A loopback bind is unreachable from
+   * outside the container's network namespace whatever compose publishes, so
+   * the insecure API it serves is not exposed.
+   */
+  apiEntrypointLoopback: boolean;
   plugins: PluginDecl[];
 }
 
@@ -563,8 +570,26 @@ export function staticFromCli(args: string[]): StaticSettings {
     apiInsecure: (flags.get("api.insecure") ?? "").toLowerCase() === "true",
     logFilePath: flags.get("log.filepath") ?? null,
     apiEntrypointPort: portOf(flags.get("entrypoints.traefik.address")) ?? 8080,
+    apiEntrypointLoopback: isLoopbackAddress(
+      flags.get("entrypoints.traefik.address"),
+    ),
     plugins: [...plugins.values()].filter((p) => p.moduleName),
   };
+}
+
+/**
+ * Whether an entrypoint address (`host:port[/proto]`) binds loopback only. An
+ * empty host (`:8080`) binds every interface; so does an unparseable one.
+ */
+export function isLoopbackAddress(
+  address: string | null | undefined,
+): boolean {
+  if (!address) return false;
+  const m = unquote(address).trim().match(/^(.*):\d+(\/\w+)?$/);
+  if (!m) return false;
+  const host = m[1].replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host === "::1" ||
+    host === "localhost";
 }
 
 function portOf(address: string | null | undefined): number | null {
@@ -619,6 +644,9 @@ export function staticFromDocument(
     apiEntrypointPort:
       portOf(asString(field(asRecord(field(eps, "traefik")), "address"))) ??
         8080,
+    apiEntrypointLoopback: isLoopbackAddress(
+      asString(field(asRecord(field(eps, "traefik")), "address")),
+    ),
     plugins,
   };
 }
@@ -687,6 +715,21 @@ export function publishesPort(
     }
   }
   return false;
+}
+
+/**
+ * Whether the insecure API is reachable from off the host: it is served
+ * (`api.insecure`), its entrypoint does not bind loopback, and compose exposes
+ * that port. A loopback bind wins over `network_mode: host` and over `ports`,
+ * since nothing outside the container's network namespace can reach it.
+ */
+export function apiIsPublished(
+  settings: StaticSettings,
+  doc: Record<string, unknown>,
+  service: string,
+): boolean {
+  return settings.apiInsecure && !settings.apiEntrypointLoopback &&
+    publishesPort(doc, service, settings.apiEntrypointPort);
 }
 
 /** `github.com/owner/repo[/sub]` -> `owner/repo`, else null. */
@@ -1041,6 +1084,97 @@ export async function gitBlobSha(content: Uint8Array): Promise<string> {
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function sha256Hex(content: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new Uint8Array(content)),
+  );
+  return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Byte-wise comparison of UTF-8 paths, as `LC_ALL=C sort` orders them. */
+function compareBytes(a: string, b: string): number {
+  const x = new TextEncoder().encode(a);
+  const y = new TextEncoder().encode(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] !== y[i]) return x[i] - y[i];
+  }
+  return x.length - y.length;
+}
+
+/**
+ * A plugins manifest (`<pluginsLocalDir>/MANIFEST.sha256`) as it reads after
+ * `changes` are applied to the tracked tree: one `<sha256>  src/<path>` line
+ * per tracked file under `<pluginsLocalDir>/src/`, in `LC_ALL=C` path order,
+ * newline-terminated -- the format `sha256sum` writes, so a repository's own
+ * check (`sha256sum`, or `git ls-files | sort` piped through it) agrees.
+ * Files the changes do not touch are hashed from their blobs via `readBlob`.
+ * A symlink is refused: `sha256sum` would hash its target, which is not in
+ * the tree.
+ */
+export async function buildPluginsManifest(
+  pluginsLocalDir: string,
+  tracked: { path: string; sha: string; mode: string }[],
+  changes: { path: string; content: Uint8Array | null }[],
+  readBlob: (sha: string) => Promise<Uint8Array>,
+): Promise<string> {
+  const dir = pluginsLocalDir.replace(/\/+$/, "");
+  const src = `${dir}/src/`;
+  const files = new Map<string, { sha: string } | { content: Uint8Array }>();
+  for (const t of tracked) {
+    if (!t.path.startsWith(src)) continue;
+    if (t.mode === "120000") {
+      throw new Refusal(
+        `${t.path} is a symlink; a plugins manifest cannot be regenerated for it`,
+      );
+    }
+    files.set(t.path, { sha: t.sha });
+  }
+  for (const c of changes) {
+    if (!c.path.startsWith(src)) continue;
+    if (c.content === null) files.delete(c.path);
+    else files.set(c.path, { content: c.content });
+  }
+  if (files.size === 0) {
+    throw new Error(`no tracked files under ${src}`);
+  }
+  const lines: string[] = [];
+  for (const path of [...files.keys()].sort(compareBytes)) {
+    const f = files.get(path)!;
+    const bytes = "content" in f ? f.content : await readBlob(f.sha);
+    lines.push(`${await sha256Hex(bytes)}  ${path.slice(dir.length + 1)}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * The paths whose manifest line differs between two manifests: changed,
+ * missing from `actual`, or not in `recorded`. A line that is not
+ * `<hash>  <path>` is reported whole.
+ */
+export function manifestDrift(recorded: string, actual: string): string[] {
+  const parse = (text: string) => {
+    const m = new Map<string, string>();
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      const at = line.indexOf("  ");
+      if (at < 0) m.set(line, "");
+      else m.set(line.slice(at + 2), line.slice(0, at));
+    }
+    return m;
+  };
+  const a = parse(recorded);
+  const b = parse(actual);
+  const out: string[] = [];
+  for (const [path, hash] of b) {
+    if (!a.has(path)) out.push(`${path} not listed`);
+    else if (a.get(path) !== hash) out.push(`${path} changed`);
+  }
+  for (const path of a.keys()) {
+    if (!b.has(path)) out.push(`${path} listed but not tracked`);
+  }
+  return out.length ? out : ["line format or order"];
+}
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
@@ -1184,6 +1318,20 @@ export class GitHub {
       { allow404: true },
     );
     return r.status !== 404;
+  }
+
+  /** A blob's raw bytes by its sha. */
+  async getBlob(repo: string, sha: string): Promise<Uint8Array> {
+    const r = await this.request(
+      "GET",
+      `/repos/${repo}/git/blobs/${encodeURIComponent(sha)}`,
+    );
+    const d = asRecord(r.data);
+    if (d.encoding !== "base64" || typeof d.content !== "string") {
+      throw new Error(`${repo} blob ${sha}: unexpected encoding ${d.encoding}`);
+    }
+    const bin = atob(d.content.replace(/\n/g, ""));
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0));
   }
 
   /** A file's text at a ref (a branch or commit), or null when absent. */
@@ -2461,7 +2609,10 @@ export interface Desired {
   files: Map<string, string>;
 }
 
-async function readDesired(g: GlobalArgs, gh: GitHub): Promise<Desired> {
+export async function readDesired(
+  g: GlobalArgs,
+  gh: GitHub,
+): Promise<Desired> {
   const repo = g.repo!;
   // Pin every read to one commit, so the plan and the PR's parent agree.
   const commit = await gh.branchHead(repo, g.ref);
@@ -2501,6 +2652,7 @@ async function readDesired(g: GlobalArgs, gh: GitHub): Promise<Desired> {
     apiInsecure: false,
     logFilePath: null,
     apiEntrypointPort: 8080,
+    apiEntrypointLoopback: false,
     plugins: [],
   };
   let configSource: Desired["configSource"] = "none";
@@ -2600,8 +2752,7 @@ async function readDesired(g: GlobalArgs, gh: GitHub): Promise<Desired> {
     ignoredFlags,
     settings,
     shadowedStaticFile: shadowed,
-    apiPublished: settings.apiInsecure &&
-      publishesPort(traefik.doc, traefik.service, settings.apiEntrypointPort),
+    apiPublished: apiIsPublished(settings, traefik.doc, traefik.service),
     pluginsLocalDir,
     vendorRecordPath,
     vendorRecord,
@@ -3411,7 +3562,7 @@ function planRemotePluginBump(
   }];
 }
 
-async function planLocalPluginBump(
+export async function planLocalPluginBump(
   g: GlobalArgs,
   gh: GitHub,
   desired: Desired,
@@ -3444,7 +3595,47 @@ async function planLocalPluginBump(
     );
   }
   const dest = `${desired.pluginsLocalDir}/src/${plugin.moduleName}`;
-  const existing = await gh.listTree(repo, desired.commit, dest);
+  // One listing of every vendored plugin: this plugin's files, and every
+  // tracked file a plugins manifest covers.
+  const srcTree = await gh.listTree(
+    repo,
+    desired.commit,
+    `${desired.pluginsLocalDir}/src`,
+  );
+  const existing = srcTree.filter((e) => e.path.startsWith(`${dest}/`));
+  // Blob bytes by git sha: the new tag's files are added below, so only
+  // files the bump does not ship are fetched.
+  const blobs = new Map<string, Uint8Array>();
+  const readBlob = async (sha: string) => {
+    let b = blobs.get(sha);
+    if (!b) {
+      b = await gh.getBlob(repo, sha);
+      blobs.set(sha, b);
+    }
+    return b;
+  };
+  // A repository that checks its vendored tree against a manifest fails CI
+  // on a re-vendor that leaves the manifest stale, so it is rewritten in the
+  // same commit. It must be current BEFORE the bump: rewriting a stale one
+  // would fold changes nobody reviewed (a hand edit to another plugin) into
+  // a version bump that may be armed for auto-merge.
+  const manifestPath = `${desired.pluginsLocalDir}/MANIFEST.sha256`;
+  const manifest = await gh.getFile(repo, manifestPath, desired.commit);
+  if (manifest !== null) {
+    const atBase = await buildPluginsManifest(
+      desired.pluginsLocalDir,
+      srcTree,
+      [],
+      readBlob,
+    );
+    if (atBase !== manifest.text) {
+      throw new Refusal(
+        `${manifestPath} does not match the tracked plugin files at ${desired.commit} (${
+          manifestDrift(manifest.text, atBase).slice(0, 10).join(", ")
+        }); fix it on ${g.ref} first, so this bump does not carry unreviewed changes`,
+      );
+    }
+  }
   if (existing.length === 0) {
     throw new Error(
       `${repo}@${desired.commit}: no vendored sources under ${dest}`,
@@ -3484,6 +3675,7 @@ async function planLocalPluginBump(
       );
     }
     const mode = file.executable ? "100755" : "100644";
+    blobs.set(await gitBlobSha(content), content);
     const before = existingByPath.get(path);
     if (
       before && before.mode === mode &&
@@ -3533,6 +3725,44 @@ async function planLocalPluginBump(
     content: new TextEncoder().encode(updated),
     mode: "100644",
   });
+  if (manifest !== null) {
+    const rewritten = await buildPluginsManifest(
+      desired.pluginsLocalDir,
+      srcTree,
+      out,
+      readBlob,
+    );
+    const count = rewritten.split("\n").length - 1;
+    if (rewritten !== manifest.text) {
+      const was = manifest.text.split("\n");
+      const now = rewritten.split("\n");
+      const wasSet = new Set(was);
+      const nowSet = new Set(now);
+      out.push({
+        path: manifestPath,
+        action: "modify",
+        changes: [
+          ...was.flatMap((line, i) =>
+            line && !nowSet.has(line)
+              ? [{ line: i + 1, before: line, after: "" }]
+              : []
+          ),
+          ...now.flatMap((line, i) =>
+            line && !wasSet.has(line)
+              ? [{ line: i + 1, before: "", after: line }]
+              : []
+          ),
+        ],
+        content: new TextEncoder().encode(rewritten),
+        mode: "100644",
+      });
+      notes.push(`${manifestPath} rewritten: ${count} tracked plugin files`);
+    } else {
+      notes.push(
+        `${manifestPath} already current: ${count} tracked plugin files`,
+      );
+    }
+  }
   notes.push(
     `vendored from ${upstream} tag ${to} (commit ${commit}), tarball sha256 ${tarball.sha256}`,
     `${keep.length} files vendored, ${unchanged} of them unchanged (tests, examples and CI files left out)`,
@@ -3974,12 +4204,18 @@ export const model = {
   type: "@sntxrr/traefik/instance",
   description:
     "One Traefik deployment: its live state (version, router and middleware health, whether plugins loaded), how far its pinned Traefik, sidecar images and plugins have fallen behind upstream, and pull requests that bump them. `inspect` and `check` are read-only; `bump` writes only a pull request to the deployment's repository, dry-run by default.",
-  version: "2026.11.10.1",
+  version: "2026.12.01.1",
   upgrades: [
     {
       toVersion: "2026.11.10.1",
       description:
         "bump gains autoMerge, requiredChecks and mergeMethod (method arguments); global arguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.01.1",
+      description:
+        "check: a loopback-bound API entrypoint is not reported as published; bump: rewrites plugins-local/MANIFEST.sha256 when re-vendoring. Arguments unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
